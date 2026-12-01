@@ -1,0 +1,97 @@
+name: Reusable Flutter Release APK Builder
+
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: 'Prefix for the uploaded APK filename (e.g., snappaper)'
+        required: true
+        type: string
+      flutter-version:
+        description: 'Flutter SDK version (leave empty for latest stable)'
+        required: false
+        type: string
+        default: ''
+      java-version:
+        description: 'JDK version required by Gradle/AGP'
+        required: false
+        type: string
+        default: '21'
+      build-args:
+        description: 'Extra arguments passed to flutter build apk (e.g., --dart-define-from-file=.env)'
+        required: false
+        type: string
+        default: ''
+      release-tag:
+        description: 'GitHub Release tag to update'
+        required: false
+        type: string
+        default: 'dev-latest'
+    secrets:
+      KEYSTORE_BASE64:
+        required: true
+      KEYSTORE_PASSWORD:
+        required: true
+      KEY_ALIAS:
+        required: true
+      KEY_PASSWORD:
+        required: true
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout App Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ inputs.java-version }}
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ inputs.flutter-version }}
+          channel: 'stable'
+          cache: true
+
+      - name: Decode Signing Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > ${{ runner.temp }}/release-keystore.jks
+
+      - name: Install Dependencies & Build Release APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release-keystore.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          flutter pub get
+          flutter build apk --release ${{ inputs.build-args }}
+
+      - name: Rename APK with Commit SHA
+        id: rename_apk
+        run: |
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          APK_FILE="${{ inputs.app-name }}-dev-${SHORT_SHA}.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "$APK_FILE"
+          echo "apk_path=$APK_FILE" >> $GITHUB_OUTPUT
+
+      - name: Upload to Rolling Pre-Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release-tag }}
+          name: "Dev Pre-Release (${{ inputs.app-name }})"
+          body: |
+            Automated release build from commit `${{ github.sha }}`.
+            **Branch:** `${{ github.ref_name }}`
+          prerelease: true
+          make_latest: false
+          files: ${{ steps.rename_apk.outputs.apk_path }}
