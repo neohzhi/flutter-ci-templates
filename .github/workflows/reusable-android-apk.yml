@@ -1,3 +1,4 @@
+$yaml = @'
 name: Reusable Flutter Release APK Builder
 
 on:
@@ -85,4 +86,42 @@ jobs:
           if grep -q "build_runner:" pubspec.yaml; then
             dart run build_runner build --delete-conflicting-outputs
           fi
-          flutter
+          flutter build apk --release ${{ inputs.build-args }}
+
+      - name: Verify APK is Not Debug-Signed
+        run: |
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          SIGNER_DN=$("$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk | grep "Signer #1 certificate DN")
+          echo "$SIGNER_DN"
+          if echo "$SIGNER_DN" | grep -q "CN=Android Debug"; then
+            echo "ERROR: APK fell back to Android Debug signing!"
+            exit 1
+          fi
+
+      - name: Rename APK with Commit SHA
+        id: package
+        run: |
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          APK_NAME="${{ inputs.app-name }}-dev-${SHORT_SHA}.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "$APK_NAME"
+          echo "apk_path=$APK_NAME" >> $GITHUB_OUTPUT
+
+      - name: Publish to GitHub Dev Pre-Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release-tag }}
+          name: "Dev Pre-Release (${{ inputs.app-name }})"
+          body: "Automated release build from commit `${{ github.sha }}` on `${{ github.ref_name }}`."
+          prerelease: true
+          make_latest: false
+          files: ${{ steps.package.outputs.apk_path }}
+'@
+
+$sha = (gh api repos/neohzhi/flutter-ci-templates/contents/.github/workflows/reusable-android-apk.yml | ConvertFrom-Json).sha
+$b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($yaml))
+
+@{
+    message = "Restore full APK build, signing verification, and release steps"
+    content = $b64
+    sha     = $sha
+} | ConvertTo-Json | gh api -X PUT repos/neohzhi/flutter-ci-templates/contents/.github/workflows/reusable-android-apk.yml --input -
