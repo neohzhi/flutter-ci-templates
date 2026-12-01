@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       app-name:
-        description: 'Prefix for the APK filename (e.g., snappaper, the_blue_pocket)'
+        description: 'Prefix for the APK filename'
         required: true
         type: string
       flutter-version:
@@ -13,7 +13,7 @@ on:
         type: string
         default: ''
       build-args:
-        description: 'Optional extra flags (e.g., --dart-define-from-file=.env)'
+        description: 'Optional extra Flutter build flags'
         required: false
         type: string
         default: ''
@@ -34,7 +34,7 @@ on:
 
 jobs:
   build-apk:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
 
@@ -51,7 +51,6 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: ${{ inputs.flutter-version }}
           channel: 'stable'
           cache: true
 
@@ -63,20 +62,16 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           echo "$KEYSTORE_BASE64" | base64 --decode > android/app/release-keystore.jks
-          cat <<EOF > android/key.properties
-          storePassword=$KEYSTORE_PASSWORD
-          keyPassword=$KEY_PASSWORD
-          keyAlias=$KEY_ALIAS
-          storeFile=release-keystore.jks
-          EOF
+          printf "storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=release-keystore.jks\n" \
+            "$KEYSTORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS" > android/key.properties
 
-          - name: Build Release APK
-          run: |
-            if [ -f android/gradle.properties ]; then
-              sed -i '/^org\.gradle\.java\.home=/d' android/gradle.properties
-            fi
-            flutter pub get
-            flutter build apk --release ${{ inputs.build-args }}
+      - name: Build Release APK
+        run: |
+          if [ -f android/gradle.properties ]; then
+            sed -i '/^org\.gradle\.java\.home=/d' android/gradle.properties
+          fi
+          flutter pub get
+          flutter build apk --release ${{ inputs.build-args }}
 
       - name: Verify APK is Not Debug-Signed
         run: |
@@ -88,7 +83,7 @@ jobs:
             exit 1
           fi
 
-      - name: Rename APK with Version & Commit SHA
+      - name: Rename APK with Commit SHA
         id: package
         run: |
           SHORT_SHA=$(git rev-parse --short HEAD)
