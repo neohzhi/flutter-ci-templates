@@ -31,6 +31,8 @@ on:
         required: true
       KEY_PASSWORD:
         required: true
+      ENV_FILE:
+        required: false
 
 jobs:
   build-apk:
@@ -54,6 +56,12 @@ jobs:
           channel: 'stable'
           cache: true
 
+      - name: Restore .env File (If Provided)
+        if: ${{ secrets.ENV_FILE != '' }}
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+        run: printf "%s\n" "$ENV_FILE" > .env
+
       - name: Configure Android Release Signing
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -71,6 +79,9 @@ jobs:
             sed -i '/^org\.gradle\.java\.home=/d' android/gradle.properties
           fi
           flutter pub get
+          if grep -q "build_runner:" pubspec.yaml; then
+            dart run build_runner build --delete-conflicting-outputs
+          fi
           flutter build apk --release ${{ inputs.build-args }}
 
       - name: Verify APK is Not Debug-Signed
