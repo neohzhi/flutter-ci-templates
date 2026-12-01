@@ -90,7 +90,7 @@ jobs:
       - name: Verify APK is Not Debug-Signed
         run: |
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
-          SIGNER_DN=$("$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk | grep "Signer #1 certificate DN")
+          SIGNER_DN=$("$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk | grep "certificate DN:")
           echo "$SIGNER_DN"
           if echo "$SIGNER_DN" | grep -q "CN=Android Debug"; then
             echo "ERROR: APK fell back to Android Debug signing!"
