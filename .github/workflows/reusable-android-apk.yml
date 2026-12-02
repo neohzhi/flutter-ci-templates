@@ -122,3 +122,31 @@ jobs:
           prerelease: true
           make_latest: false
           files: ${{ steps.package.outputs.apk_path }}
+
+      - name: Keep only latest build (max 1)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 1. Keep only the newest APK asset inside dev-latest
+          OLD_ASSETS=$(gh release view dev-latest --json assets --jq '.assets | sort_by(.createdAt) | reverse | .[1:][].name' 2>/dev/null || true)
+          for asset in $OLD_ASSETS; do
+            gh release delete-asset dev-latest "$asset" --yes || true
+          done
+
+          # 2. Keep only the newest dev-* release (if separate tags are created)
+          OLD_RELEASES=$(gh release list --json tagName,createdAt --jq '[.[] | select(.tagName | startswith("dev-"))] | sort_by(.createdAt) | reverse | .[1:][].tagName' 2>/dev/null || true)
+          for tag in $OLD_RELEASES; do
+            gh release delete "$tag" --yes --cleanup-tag || true
+          done
+
+          # 3. Keep only the newest workflow artifact
+          OLD_ARTIFACTS=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts" --jq '.artifacts | sort_by(.created_at) | reverse | .[1:][].id' 2>/dev/null || true)
+          for id in $OLD_ARTIFACTS; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" || true
+          done
+
+          # 4. Delete older completed workflow runs (requires actions: write in caller workflow)
+          OLD_RUNS=$(gh run list --workflow "$GITHUB_WORKFLOW" --status completed --json databaseId --jq ".[] | select(.databaseId != $GITHUB_RUN_ID) | .databaseId" 2>/dev/null || true)
+          for run_id in $OLD_RUNS; do
+            gh run delete "$run_id" || true
+          done
