@@ -123,7 +123,7 @@ jobs:
           make_latest: false
           files: ${{ steps.package.outputs.apk_path }}
 
-      - name: Keep only latest build (max 1)
+      - name: Keep only latest build
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
