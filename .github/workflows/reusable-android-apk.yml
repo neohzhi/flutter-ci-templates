@@ -44,15 +44,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY/CodeQL"
+          df -h /
+
       - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '21'
-      - name: Free disk space on runner
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY/CodeQL"
-          df -h /
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -79,10 +80,6 @@ jobs:
           echo "$KEYSTORE_BASE64" | base64 --decode > android/app/release-keystore.jks
           printf "storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=release-keystore.jks\n" \
             "$KEYSTORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS" > android/key.properties
-      - name: Free disk space on runner
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY/CodeQL"
-          df -h /
 
       - name: Build Release APK
         run: |
@@ -105,38 +102,43 @@ jobs:
             exit 1
           fi
 
-      - name: Rename APK with Commit SHA
+      - name: Prepare APK with Build Time and Commit SHA
         id: package
         run: |
           SHORT_SHA=$(git rev-parse --short HEAD)
-          APK_NAME="${{ inputs.app-name }}-dev-${SHORT_SHA}.apk"
+          BUILD_TIME=$(TZ='Asia/Kuala_Lumpur' date '+%Y-%m-%d %H:%M:%S MYT')
+          FILE_STAMP=$(TZ='Asia/Kuala_Lumpur' date '+%Y%m%d-%H%M')
+          APK_NAME="${{ inputs.app-name }}-dev-${FILE_STAMP}-${SHORT_SHA}.apk"
           cp build/app/outputs/flutter-apk/app-release.apk "$APK_NAME"
-          echo "apk_path=$APK_NAME" >> $GITHUB_OUTPUT
+          echo "apk_path=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "build_time=$BUILD_TIME" >> "$GITHUB_OUTPUT"
 
       - name: Publish to GitHub Dev Pre-Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release-tag }}
-          name: "Dev Pre-Release (${{ inputs.app-name }})"
-          body: "Automated release build from commit `${{ github.sha }}` on `${{ github.ref_name }}`."
+          name: "Dev Pre-Release (${{ inputs.app-name }}) — ${{ steps.package.outputs.build_time }}"
+          body: |
+            **Latest Build Time:** ${{ steps.package.outputs.build_time }}
+            **Commit:** `${{ github.sha }}` on `${{ github.ref_name }}`
           prerelease: true
           make_latest: false
           files: ${{ steps.package.outputs.apk_path }}
 
-      - name: Keep only latest build
+      - name: Keep only latest build (max 1)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # 1. Keep only the newest APK asset inside dev-latest
-          OLD_ASSETS=$(gh release view dev-latest --json assets --jq '.assets | sort_by(.createdAt) | reverse | .[1:][].name' 2>/dev/null || true)
-          for asset in $OLD_ASSETS; do
-            gh release delete-asset dev-latest "$asset" --yes || true
+          # 1. Keep only the newest APK asset inside the release tag
+          OLD_ASSET_IDS=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/${{ inputs.release-tag }}" --jq '.assets | sort_by(.created_at) | reverse | .[1:][].id' 2>/dev/null || true)
+          for id in $OLD_ASSET_IDS; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id" || true
           done
 
-          # 2. Keep only the newest dev-* release (if separate tags are created)
-          OLD_RELEASES=$(gh release list --json tagName,createdAt --jq '[.[] | select(.tagName | startswith("dev-"))] | sort_by(.createdAt) | reverse | .[1:][].tagName' 2>/dev/null || true)
-          for tag in $OLD_RELEASES; do
-            gh release delete "$tag" --yes --cleanup-tag || true
+          # 2. Keep only the newest dev-* release (excluding dev-latest)
+          OLD_RELEASE_IDS=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '[.[] | select(.tag_name != "dev-latest" and (.tag_name | startswith("dev-")))] | sort_by(.created_at) | reverse | .[1:][].id' 2>/dev/null || true)
+          for id in $OLD_RELEASE_IDS; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id" || true
           done
 
           # 3. Keep only the newest workflow artifact
@@ -146,7 +148,7 @@ jobs:
           done
 
           # 4. Delete older completed workflow runs (requires actions: write in caller workflow)
-          OLD_RUNS=$(gh run list --workflow "$GITHUB_WORKFLOW" --status completed --json databaseId --jq ".[] | select(.databaseId != $GITHUB_RUN_ID) | .databaseId" 2>/dev/null || true)
+          OLD_RUNS=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$GITHUB_WORKFLOW" --status completed --json databaseId --jq ".[] | select(.databaseId != $GITHUB_RUN_ID) | .databaseId" 2>/dev/null || true)
           for run_id in $OLD_RUNS; do
-            gh run delete "$run_id" || true
+            gh run delete --repo "$GITHUB_REPOSITORY" "$run_id" || true
           done
