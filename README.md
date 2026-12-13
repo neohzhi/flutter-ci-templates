@@ -4,8 +4,17 @@ Reusable GitHub Actions workflows for Flutter apps.
 
 ## `reusable-android-apk.yml`
 
-Builds a signed release APK and publishes it to a rolling `dev-latest` pre-release,
+Builds a signed release APK and publishes it to a per-version pre-release,
 **only when the top-level `version:` in `pubspec.yaml` changes** (or on a manual run).
+
+| Version in `pubspec.yaml` | Release tag | APK |
+| --- | --- | --- |
+| `1.0.1+2` | `dev-v1.0.1-b2` | `my_app-v1.0.1-b2.apk` |
+| `1.0.1` | `dev-v1.0.1` | `my_app-v1.0.1.apk` |
+
+Re-running the same version updates its release in place (APK replaced, tag moved
+to the new commit). A new version creates a new tag and release. Editing other
+parts of `pubspec.yaml` starts a run, but the build is skipped.
 
 ### Caller workflow
 
@@ -42,8 +51,8 @@ jobs:
 | `app-name` | required | APK filename prefix |
 | `flutter-version` | latest stable | Pin a Flutter version |
 | `build-args` | empty | Extra `flutter build apk` flags |
-| `release-tag` | `dev-latest` | Rolling release tag |
-| `ignore-build-number` | `false` | Skip builds when only `+N` changes |
+| `tag-prefix` | `dev-` | Release tag prefix, keeps dev builds out of production `v*` tags |
+| `ignore-build-number` | `false` | Skip builds when only `+N` changes; tag and APK name omit `-bN` |
 | `cleanup-old-runs` | `true` | Delete older completed runs of the caller workflow |
 
 ### Requirements
