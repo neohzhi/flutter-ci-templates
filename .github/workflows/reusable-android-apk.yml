@@ -1,12 +1,14 @@
 name: Reusable Flutter Release APK Builder
 
-# Builds, signs and publishes a dev APK ONLY when the top-level `version:` in
-# pubspec.yaml actually changes (or when a run is started manually).
+# Builds, signs and publishes a GitHub Release ONLY when the top-level
+# `version:` in pubspec.yaml actually changes (or when a run is started manually).
 #
-# Each version gets its own pre-release:   tag  dev-v1.2.3-b4
-#                                          APK  my_app-v1.2.3-b4.apk
-# Re-running the same version updates that release in place (APK replaced, tag
-# moved to the new commit). A new version creates a new tag and release.
+#   pubspec version 1.2.3+4  ->  tag v1.2.3, release "my_app v1.2.3",
+#                                assets my_app-v1.2.3.apk + SHA256SUMS.txt,
+#                                auto-generated release notes.
+#
+# A version that already has a release is never overwritten (the run is skipped
+# with a warning) unless `overwrite-existing` is true.
 #
 # Assumptions
 #   - pubspec.yaml is at the repository root.
@@ -37,15 +39,25 @@ on:
         type: string
         default: ''
       tag-prefix:
-        description: 'Prefix for the per-version release tag (e.g. dev- gives dev-v1.2.3-b4); keeps dev builds out of your production v* tags'
+        description: 'Prefix for the release tag (e.g. dev- gives dev-v1.2.3)'
         required: false
         type: string
-        default: 'dev-'
-      ignore-build-number:
-        description: 'If true, a +build-only change (1.2.3+4 -> 1.2.3+5) does not trigger a build, and the tag/APK name omit the build number'
+        default: ''
+      prerelease:
+        description: 'Publish as a pre-release instead of a regular release'
         required: false
         type: boolean
         default: false
+      overwrite-existing:
+        description: 'Rebuild and replace the assets of a version that already has a release'
+        required: false
+        type: boolean
+        default: false
+      ignore-build-number:
+        description: 'If true, only the version name (1.2.3) matters: a +build-only change does not release, and the tag/APK name omit the build number'
+        required: false
+        type: boolean
+        default: true
       cleanup-old-runs:
         description: 'Delete older completed runs of the calling workflow'
         required: false
@@ -95,6 +107,8 @@ jobs:
           BEFORE: ${{ github.event.before }}
           IGNORE_BUILD: ${{ inputs.ignore-build-number }}
           TAG_PREFIX: ${{ inputs.tag-prefix }}
+          OVERWRITE: ${{ inputs.overwrite-existing }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
@@ -193,6 +207,18 @@ jobs:
               REASON="event '$EVENT' does not trigger builds"
               ;;
           esac
+
+          # Published releases are immutable by default.
+          if [ "$CHANGED" = "true" ] && [ "$OVERWRITE" != "true" ]; then
+            if OUT="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" 2>&1)"; then
+              CHANGED=false
+              REASON="release $RELEASE_TAG already exists; bump the version, or set overwrite-existing: true to rebuild it"
+              echo "::warning::$REASON"
+            elif ! grep -q 'HTTP 404' <<< "$OUT"; then
+              echo "::error::Could not check for an existing release: $OUT"
+              exit 1
+            fi
+          fi
 
           {
             echo "changed=$CHANGED"
@@ -373,6 +399,11 @@ jobs:
             echo "$dest" >> "$NAMES_FILE"
           done
 
+          # Checksums let people verify the download.
+          xargs -d '\n' sha256sum -- < "$NAMES_FILE" > SHA256SUMS.txt
+          echo "SHA256SUMS.txt" >> "$NAMES_FILE"
+          cat SHA256SUMS.txt
+
           {
             echo "build_time=$BUILD_TIME"
             echo "files<<EOF_APK_FILES"
@@ -381,7 +412,8 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # softprops/action-gh-release does not move an existing tag, so without
-      # this step a re-run of the same version would keep the old commit.
+      # this step an overwritten release (or an orphan tag from a failed run) would
+      # keep pointing at an old commit.
       - name: Point release tag at this commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -396,18 +428,21 @@ jobs:
               -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA" > /dev/null
           fi
 
-      - name: Publish to GitHub dev pre-release
+      - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.detect-version.outputs.release-tag }}
-          name: "${{ inputs.app-name }} v${{ needs.detect-version.outputs.version }}"
+          name: "${{ inputs.app-name }} ${{ needs.detect-version.outputs.version-label }}"
+          # The body below is placed above GitHub's auto-generated changelog.
           body: |
             **Version:** `${{ needs.detect-version.outputs.version }}`
-            **Build time:** ${{ steps.package.outputs.build_time }}
             **Commit:** `${{ github.sha }}` on `${{ github.ref_name }}`
-            **Run:** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          prerelease: true
-          make_latest: false
+            **Built:** ${{ steps.package.outputs.build_time }}
+            Verify downloads with `SHA256SUMS.txt`.
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ inputs.prerelease }}
+          make_latest: ${{ inputs.prerelease && 'false' || 'legacy' }}
           fail_on_unmatched_files: true
           files: ${{ steps.package.outputs.files }}
 
