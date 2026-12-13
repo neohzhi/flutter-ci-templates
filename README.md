@@ -4,22 +4,25 @@ Reusable GitHub Actions workflows for Flutter apps.
 
 ## `reusable-android-apk.yml`
 
-Builds a signed release APK and publishes it to a per-version pre-release,
+Builds a signed release APK and publishes a GitHub Release,
 **only when the top-level `version:` in `pubspec.yaml` changes** (or on a manual run).
 
-| Version in `pubspec.yaml` | Release tag | APK |
-| --- | --- | --- |
-| `1.0.1+2` | `dev-v1.0.1-b2` | `my_app-v1.0.1-b2.apk` |
-| `1.0.1` | `dev-v1.0.1` | `my_app-v1.0.1.apk` |
+| `pubspec.yaml` | Tag | Release title | Assets |
+| --- | --- | --- | --- |
+| `version: 1.0.1+2` | `v1.0.1` | `my_app v1.0.1` | `my_app-v1.0.1.apk`, `SHA256SUMS.txt` |
 
-Re-running the same version updates its release in place (APK replaced, tag moved
-to the new commit). A new version creates a new tag and release. Editing other
-parts of `pubspec.yaml` starts a run, but the build is skipped.
+- Release notes are auto-generated from merged PRs and commits since the previous release.
+- A version that already has a release is **never overwritten**: the run is skipped with a
+  warning. Set `overwrite-existing: true` to rebuild it deliberately.
+- Editing other parts of `pubspec.yaml` starts a run, but the build is skipped.
+- By default only the version name counts. `1.0.1+2` to `1.0.1+3` does not release.
+  Set `ignore-build-number: false` to release on build-number bumps too
+  (tag `v1.0.1-b3`, APK `my_app-v1.0.1-b3.apk`).
 
 ### Caller workflow
 
 ```yaml
-name: Build Dev Release APK
+name: Release APK
 
 on:
   push:
@@ -32,7 +35,7 @@ permissions:
   actions: write   # optional: enables old-run cleanup
 
 jobs:
-  build:
+  release:
     uses: neohzhi/flutter-ci-templates/.github/workflows/reusable-android-apk.yml@main
     with:
       app-name: my_app
@@ -48,11 +51,13 @@ jobs:
 
 | Input | Default | Purpose |
 | --- | --- | --- |
-| `app-name` | required | APK filename prefix |
+| `app-name` | required | APK filename prefix and release title |
 | `flutter-version` | latest stable | Pin a Flutter version |
 | `build-args` | empty | Extra `flutter build apk` flags |
-| `tag-prefix` | `dev-` | Release tag prefix, keeps dev builds out of production `v*` tags |
-| `ignore-build-number` | `false` | Skip builds when only `+N` changes; tag and APK name omit `-bN` |
+| `tag-prefix` | empty | Release tag prefix (`dev-` gives `dev-v1.0.1`) |
+| `prerelease` | `false` | Publish as a pre-release instead of a regular release |
+| `overwrite-existing` | `false` | Rebuild and replace a version that already has a release |
+| `ignore-build-number` | `true` | Only the version name triggers a release |
 | `cleanup-old-runs` | `true` | Delete older completed runs of the caller workflow |
 
 ### Requirements
