@@ -1,5 +1,19 @@
 name: Reusable Flutter Release APK Builder
 
+# Builds, signs and publishes a dev APK ONLY when the top-level `version:` in
+# pubspec.yaml actually changes (or when a run is started manually).
+#
+# Assumptions
+#   - pubspec.yaml is at the repository root.
+#   - The caller grants `contents: write` (and `actions: write` for run cleanup).
+#
+# Recommended caller triggers:
+#   on:
+#     push:
+#       branches: [main]
+#       paths: [pubspec.yaml]      # cheap pre-filter; the gate below is the source of truth
+#     workflow_dispatch:
+
 on:
   workflow_call:
     inputs:
@@ -22,6 +36,16 @@ on:
         required: false
         type: string
         default: 'dev-latest'
+      ignore-build-number:
+        description: 'If true, a change to only the +build part (1.2.3+4 -> 1.2.3+5) does not trigger a build'
+        required: false
+        type: boolean
+        default: false
+      cleanup-old-runs:
+        description: 'Delete older completed runs of the calling workflow'
+        required: false
+        type: boolean
+        default: true
     secrets:
       KEYSTORE_BASE64:
         required: true
@@ -35,12 +59,180 @@ on:
         required: false
 
 jobs:
-  build-apk:
+  # ---------------------------------------------------------------------------
+  # Gate: decide whether the version in pubspec.yaml changed in this push.
+  # ---------------------------------------------------------------------------
+  detect-version:
+    name: Detect version change
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      changed: ${{ steps.detect.outputs.changed }}
+      version: ${{ steps.detect.outputs.version }}
+      version-name: ${{ steps.detect.outputs.version-name }}
+      build-number: ${{ steps.detect.outputs.build-number }}
+      previous: ${{ steps.detect.outputs.previous }}
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Compare pubspec version with previous push
+        id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          IGNORE_BUILD: ${{ inputs.ignore-build-number }}
+        run: |
+          set -euo pipefail
+
+          # Reads the first TOP-LEVEL `version:` line (column 0), so nested keys
+          # such as `version:` under a dependency are never matched. Handles CRLF,
+          # quotes and trailing comments.
+          extract_version() {
+            tr -d '\r' | awk '
+              /^version:/ {
+                v = $0
+                sub(/^version:[[:space:]]*/, "", v)
+                sub(/[[:space:]]*#.*$/, "", v)
+                gsub("\"", "", v)
+                gsub("\047", "", v)
+                gsub(/[[:space:]]+$/, "", v)
+                print v
+                exit
+              }'
+          }
+
+          if [ ! -f pubspec.yaml ]; then
+            echo "::error::pubspec.yaml not found at the repository root."
+            exit 1
+          fi
+
+          CURRENT="$(extract_version < pubspec.yaml)"
+          if [ -z "$CURRENT" ]; then
+            echo "::error::No top-level 'version:' field found in pubspec.yaml."
+            exit 1
+          fi
+          if ! [[ "$CURRENT" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "::error::Unrecognised version format '$CURRENT' (expected e.g. 1.2.3 or 1.2.3+4)."
+            exit 1
+          fi
+
+          NAME="${CURRENT%%+*}"
+          BUILD=""
+          if [[ "$CURRENT" == *+* ]]; then
+            BUILD="${CURRENT#*+}"
+          fi
+
+          PREVIOUS=""
+          CHANGED=false
+          REASON=""
+
+          case "$EVENT" in
+            workflow_dispatch)
+              CHANGED=true
+              REASON="manual run"
+              ;;
+            push)
+              if [ -z "$BEFORE" ] || [[ "$BEFORE" =~ ^0+$ ]]; then
+                CHANGED=true
+                REASON="first push to this ref (no previous commit)"
+              elif git fetch --no-tags --depth=1 --quiet origin "$BEFORE" 2>/dev/null; then
+                # Compare against the commit the ref pointed to BEFORE this push,
+                # so multi-commit pushes and merges are judged by their net effect.
+                PREVIOUS="$(git show "$BEFORE:pubspec.yaml" 2>/dev/null | extract_version || true)"
+                if [ -z "$PREVIOUS" ]; then
+                  CHANGED=true
+                  REASON="no version found in the previous commit"
+                else
+                  OLD_CMP="$PREVIOUS"
+                  NEW_CMP="$CURRENT"
+                  if [ "$IGNORE_BUILD" = "true" ]; then
+                    OLD_CMP="${OLD_CMP%%+*}"
+                    NEW_CMP="${NEW_CMP%%+*}"
+                  fi
+                  if [ "$OLD_CMP" != "$NEW_CMP" ]; then
+                    CHANGED=true
+                    REASON="version changed: $PREVIOUS -> $CURRENT"
+                  else
+                    REASON="version unchanged ($CURRENT)"
+                  fi
+                fi
+              else
+                # Force-push or rewritten history: the old commit no longer exists.
+                CHANGED=true
+                REASON="previous commit unavailable (force push?); building to be safe"
+                echo "::warning::$REASON"
+              fi
+              ;;
+            *)
+              REASON="event '$EVENT' does not trigger builds"
+              ;;
+          esac
+
+          {
+            echo "changed=$CHANGED"
+            echo "version=$CURRENT"
+            echo "version-name=$NAME"
+            echo "build-number=$BUILD"
+            echo "previous=$PREVIOUS"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Version gate"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Current version | \`$CURRENT\` |"
+            echo "| Previous version | \`${PREVIOUS:-n/a}\` |"
+            echo "| Build triggered | **$CHANGED** |"
+            echo "| Reason | $REASON |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "$REASON"
+
+  # ---------------------------------------------------------------------------
+  # Build: only runs when the gate says the version changed.
+  # ---------------------------------------------------------------------------
+  build-apk:
+    name: Build and publish APK
+    needs: detect-version
+    if: needs.detect-version.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Permissions are inherited from the caller (needs contents: write; add
+    # actions: write to also enable old-run cleanup, which is skipped otherwise).
+    # Serialise publishes to the same rolling tag. A newer pending run replaces
+    # an older pending one; a run already in progress is never cancelled
+    # half-way through publishing.
+    concurrency:
+      group: apk-${{ github.repository }}-${{ inputs.release-tag }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Validate signing secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              missing+=("$name")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required secrets: ${missing[*]}. Set them in the repository's Actions secrets and pass them to this workflow."
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -62,7 +254,7 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Restore .env File (If Provided)
+      - name: Restore .env file (if provided)
         env:
           ENV_FILE: ${{ secrets.ENV_FILE }}
         run: |
@@ -70,85 +262,175 @@ jobs:
             printf "%s\n" "$ENV_FILE" > .env
           fi
 
-      - name: Configure Android Release Signing
+      - name: Configure Android release signing
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           echo "$KEYSTORE_BASE64" | base64 --decode > android/app/release-keystore.jks
+          if [ ! -s android/app/release-keystore.jks ]; then
+            echo "::error::KEYSTORE_BASE64 decoded to an empty file."
+            exit 1
+          fi
           printf "storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=release-keystore.jks\n" \
             "$KEYSTORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS" > android/key.properties
 
-      - name: Build Release APK
+      - name: Build release APK
+        env:
+          BUILD_ARGS: ${{ inputs.build-args }}
         run: |
+          set -euo pipefail
+          # Drop machine-specific JDK paths so the runner's Java 21 is used.
           if [ -f android/gradle.properties ]; then
             sed -i '/^org\.gradle\.java\.home=/d' android/gradle.properties
           fi
           flutter pub get
-          if grep -q "build_runner:" pubspec.yaml; then
+          if grep -Eq '^[[:space:]]+build_runner:' pubspec.yaml; then
             dart run build_runner build --delete-conflicting-outputs
           fi
-          flutter build apk --release ${{ inputs.build-args }}
+          # BUILD_ARGS is intentionally unquoted so multiple flags split correctly.
+          # shellcheck disable=SC2086
+          flutter build apk --release $BUILD_ARGS
 
-      - name: Verify APK is Not Debug-Signed
+      - name: Verify signatures and package APKs
+        id: package
+        env:
+          APP_NAME: ${{ inputs.app-name }}
+          VERSION_NAME: ${{ needs.detect-version.outputs.version-name }}
+          BUILD_NUMBER: ${{ needs.detect-version.outputs.build-number }}
         run: |
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
-          SIGNER_DN=$("$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk | grep "certificate DN:")
-          echo "$SIGNER_DN"
-          if echo "$SIGNER_DN" | grep -q "CN=Android Debug"; then
-            echo "ERROR: APK fell back to Android Debug signing!"
+          set -euo pipefail
+
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found on the runner."
             exit 1
           fi
 
-      - name: Prepare APK with Build Time and Commit SHA
-        id: package
-        run: |
-          SHORT_SHA=$(git rev-parse --short HEAD)
-          BUILD_TIME=$(TZ='Asia/Kuala_Lumpur' date '+%Y-%m-%d %H:%M:%S MYT')
-          FILE_STAMP=$(TZ='Asia/Kuala_Lumpur' date '+%Y%m%d-%H%M')
-          APK_NAME="${{ inputs.app-name }}-dev-${FILE_STAMP}-${SHORT_SHA}.apk"
-          cp build/app/outputs/flutter-apk/app-release.apk "$APK_NAME"
-          echo "apk_path=$APK_NAME" >> "$GITHUB_OUTPUT"
-          echo "build_time=$BUILD_TIME" >> "$GITHUB_OUTPUT"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          BUILD_TIME="$(TZ='Asia/Kuala_Lumpur' date '+%Y-%m-%d %H:%M:%S MYT')"
+          FILE_STAMP="$(TZ='Asia/Kuala_Lumpur' date '+%Y%m%d-%H%M')"
 
-      - name: Publish to GitHub Dev Pre-Release
+          VERSION_TAG="v${VERSION_NAME}"
+          if [ -n "$BUILD_NUMBER" ]; then
+            VERSION_TAG="${VERSION_TAG}-b${BUILD_NUMBER}"
+          fi
+          # '+' and other special characters get rewritten by GitHub in asset names.
+          SAFE_PREFIX="$(printf '%s' "${APP_NAME}-${VERSION_TAG}" | tr -c 'A-Za-z0-9._-' '_')"
+
+          # Handles --split-per-abi (several APKs) and --flavor (app-<flavor>-release.apk).
+          shopt -s nullglob
+          SOURCES=(build/app/outputs/flutter-apk/*-release.apk)
+          if [ "${#SOURCES[@]}" -eq 0 ]; then
+            echo "::error::No *-release.apk found in build/app/outputs/flutter-apk/."
+            exit 1
+          fi
+
+          NAMES_FILE="$RUNNER_TEMP/apk-names.txt"
+          : > "$NAMES_FILE"
+
+          for src in "${SOURCES[@]}"; do
+            base="$(basename "$src")"
+
+            SIGNER_DN="$("$APKSIGNER" verify --print-certs "$src" | grep 'certificate DN:' || true)"
+            echo "$base -> ${SIGNER_DN:-<no signer>}"
+            if [ -z "$SIGNER_DN" ]; then
+              echo "::error::$base is unsigned or its signature could not be verified."
+              exit 1
+            fi
+            if grep -q 'CN=Android Debug' <<< "$SIGNER_DN"; then
+              echo "::error::$base fell back to Android Debug signing!"
+              exit 1
+            fi
+
+            suffix=""
+            if [ "$base" != "app-release.apk" ]; then
+              suffix="-${base#app-}"
+              suffix="${suffix%-release.apk}"
+            fi
+
+            dest="${SAFE_PREFIX}-dev-${FILE_STAMP}-${SHORT_SHA}${suffix}.apk"
+            cp "$src" "$dest"
+            echo "$dest" >> "$NAMES_FILE"
+          done
+
+          {
+            echo "build_time=$BUILD_TIME"
+            echo "files<<EOF_APK_FILES"
+            cat "$NAMES_FILE"
+            echo "EOF_APK_FILES"
+          } >> "$GITHUB_OUTPUT"
+
+      # softprops/action-gh-release does not move an existing tag, so without
+      # this step `dev-latest` would keep pointing at the first build's commit.
+      - name: Point rolling tag at this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" > /dev/null 2>&1; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG" \
+              -f sha="$GITHUB_SHA" -F force=true > /dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA" > /dev/null
+          fi
+
+      - name: Publish to GitHub dev pre-release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release-tag }}
-          name: "Dev Pre-Release (${{ inputs.app-name }}) — ${{ steps.package.outputs.build_time }}"
+          name: "Dev Pre-Release (${{ inputs.app-name }}) v${{ needs.detect-version.outputs.version }}"
           body: |
-            **Latest Build Time:** ${{ steps.package.outputs.build_time }}
+            **Version:** `${{ needs.detect-version.outputs.version }}`
+            **Build time:** ${{ steps.package.outputs.build_time }}
             **Commit:** `${{ github.sha }}` on `${{ github.ref_name }}`
+            **Run:** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           prerelease: true
           make_latest: false
-          files: ${{ steps.package.outputs.apk_path }}
+          fail_on_unmatched_files: true
+          files: ${{ steps.package.outputs.files }}
 
-      - name: Keep only latest build (max 1)
+      # Remove every asset on the rolling release that is not part of THIS build.
+      # (Safer than "keep newest N", which breaks with multi-APK builds.)
+      - name: Remove stale release assets
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          set -euo pipefail
+          KEEP="$RUNNER_TEMP/apk-names.txt"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
+            --jq '.assets[] | "\(.id)\t\(.name)"' |
+          while IFS=$'\t' read -r id name; do
+            if ! grep -Fxq -- "$name" "$KEEP"; then
+              echo "Deleting stale asset: $name"
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+            fi
+          done
+
+      # Only touches completed runs of the calling workflow file; never other
+      # workflows, artifacts or releases.
+      - name: Delete older completed runs of this workflow
+        if: inputs.cleanup-old-runs
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # 1. Keep only the newest APK asset inside the release tag
-          OLD_ASSET_IDS=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/${{ inputs.release-tag }}" --jq '.assets | sort_by(.created_at) | reverse | .[1:][].id' 2>/dev/null || true)
-          for id in $OLD_ASSET_IDS; do
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id" || true
-          done
-
-          # 2. Keep only the newest dev-* release (excluding dev-latest)
-          OLD_RELEASE_IDS=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '[.[] | select(.tag_name != "dev-latest" and (.tag_name | startswith("dev-")))] | sort_by(.created_at) | reverse | .[1:][].id' 2>/dev/null || true)
-          for id in $OLD_RELEASE_IDS; do
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id" || true
-          done
-
-          # 3. Keep only the newest workflow artifact
-          OLD_ARTIFACTS=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts" --jq '.artifacts | sort_by(.created_at) | reverse | .[1:][].id' 2>/dev/null || true)
-          for id in $OLD_ARTIFACTS; do
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" || true
-          done
-
-          # 4. Delete older completed workflow runs (requires actions: write in caller workflow)
-          OLD_RUNS=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$GITHUB_WORKFLOW" --status completed --json databaseId --jq ".[] | select(.databaseId != $GITHUB_RUN_ID) | .databaseId" 2>/dev/null || true)
-          for run_id in $OLD_RUNS; do
+          set -euo pipefail
+          WORKFLOW_FILE="${GITHUB_WORKFLOW_REF#*/.github/workflows/}"
+          WORKFLOW_FILE="${WORKFLOW_FILE%%@*}"
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow "$WORKFLOW_FILE" \
+            --status completed --limit 100 --json databaseId --jq '.[].databaseId' |
+          while read -r run_id; do
             gh run delete --repo "$GITHUB_REPOSITORY" "$run_id" || true
           done
+
+      - name: Remove signing material from the runner
+        if: always()
+        run: rm -f android/app/release-keystore.jks android/key.properties .env
