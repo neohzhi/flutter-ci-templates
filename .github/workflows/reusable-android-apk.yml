@@ -3,6 +3,11 @@ name: Reusable Flutter Release APK Builder
 # Builds, signs and publishes a dev APK ONLY when the top-level `version:` in
 # pubspec.yaml actually changes (or when a run is started manually).
 #
+# Each version gets its own pre-release:   tag  dev-v1.2.3-b4
+#                                          APK  my_app-v1.2.3-b4.apk
+# Re-running the same version updates that release in place (APK replaced, tag
+# moved to the new commit). A new version creates a new tag and release.
+#
 # Assumptions
 #   - pubspec.yaml is at the repository root.
 #   - The caller grants `contents: write` (and `actions: write` for run cleanup).
@@ -31,13 +36,13 @@ on:
         required: false
         type: string
         default: ''
-      release-tag:
-        description: 'Rolling GitHub Release tag'
+      tag-prefix:
+        description: 'Prefix for the per-version release tag (e.g. dev- gives dev-v1.2.3-b4); keeps dev builds out of your production v* tags'
         required: false
         type: string
-        default: 'dev-latest'
+        default: 'dev-'
       ignore-build-number:
-        description: 'If true, a change to only the +build part (1.2.3+4 -> 1.2.3+5) does not trigger a build'
+        description: 'If true, a +build-only change (1.2.3+4 -> 1.2.3+5) does not trigger a build, and the tag/APK name omit the build number'
         required: false
         type: boolean
         default: false
@@ -74,6 +79,8 @@ jobs:
       version-name: ${{ steps.detect.outputs.version-name }}
       build-number: ${{ steps.detect.outputs.build-number }}
       previous: ${{ steps.detect.outputs.previous }}
+      version-label: ${{ steps.detect.outputs.version-label }}
+      release-tag: ${{ steps.detect.outputs.release-tag }}
 
     steps:
       - name: Checkout repository
@@ -87,6 +94,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
           IGNORE_BUILD: ${{ inputs.ignore-build-number }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
         run: |
           set -euo pipefail
 
@@ -126,6 +134,18 @@ jobs:
           BUILD=""
           if [[ "$CURRENT" == *+* ]]; then
             BUILD="${CURRENT#*+}"
+          fi
+
+          # NAME never contains '+', so the label is safe in tags and file names.
+          if [ -n "$BUILD" ] && [ "$IGNORE_BUILD" != "true" ]; then
+            VERSION_LABEL="v${NAME}-b${BUILD}"
+          else
+            VERSION_LABEL="v${NAME}"
+          fi
+          RELEASE_TAG="${TAG_PREFIX}${VERSION_LABEL}"
+          if ! git check-ref-format "refs/tags/$RELEASE_TAG"; then
+            echo "::error::'$RELEASE_TAG' is not a valid git tag name (check the tag-prefix input)."
+            exit 1
           fi
 
           PREVIOUS=""
@@ -180,6 +200,8 @@ jobs:
             echo "version-name=$NAME"
             echo "build-number=$BUILD"
             echo "previous=$PREVIOUS"
+            echo "version-label=$VERSION_LABEL"
+            echo "release-tag=$RELEASE_TAG"
           } >> "$GITHUB_OUTPUT"
 
           {
@@ -190,6 +212,7 @@ jobs:
             echo "| Current version | \`$CURRENT\` |"
             echo "| Previous version | \`${PREVIOUS:-n/a}\` |"
             echo "| Build triggered | **$CHANGED** |"
+            echo "| Release tag | \`$RELEASE_TAG\` |"
             echo "| Reason | $REASON |"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -206,11 +229,11 @@ jobs:
     timeout-minutes: 45
     # Permissions are inherited from the caller (needs contents: write; add
     # actions: write to also enable old-run cleanup, which is skipped otherwise).
-    # Serialise publishes to the same rolling tag. A newer pending run replaces
+    # Serialise publishes to the same release tag. A newer pending run replaces
     # an older pending one; a run already in progress is never cancelled
     # half-way through publishing.
     concurrency:
-      group: apk-${{ github.repository }}-${{ inputs.release-tag }}
+      group: apk-${{ github.repository }}-${{ needs.detect-version.outputs.release-tag }}
       cancel-in-progress: false
 
     steps:
@@ -299,8 +322,7 @@ jobs:
         id: package
         env:
           APP_NAME: ${{ inputs.app-name }}
-          VERSION_NAME: ${{ needs.detect-version.outputs.version-name }}
-          BUILD_NUMBER: ${{ needs.detect-version.outputs.build-number }}
+          VERSION_LABEL: ${{ needs.detect-version.outputs.version-label }}
         run: |
           set -euo pipefail
 
@@ -310,16 +332,10 @@ jobs:
             exit 1
           fi
 
-          SHORT_SHA="$(git rev-parse --short HEAD)"
           BUILD_TIME="$(TZ='Asia/Kuala_Lumpur' date '+%Y-%m-%d %H:%M:%S MYT')"
-          FILE_STAMP="$(TZ='Asia/Kuala_Lumpur' date '+%Y%m%d-%H%M')"
 
-          VERSION_TAG="v${VERSION_NAME}"
-          if [ -n "$BUILD_NUMBER" ]; then
-            VERSION_TAG="${VERSION_TAG}-b${BUILD_NUMBER}"
-          fi
-          # '+' and other special characters get rewritten by GitHub in asset names.
-          SAFE_PREFIX="$(printf '%s' "${APP_NAME}-${VERSION_TAG}" | tr -c 'A-Za-z0-9._-' '_')"
+          # Special characters get rewritten by GitHub in asset names, so keep it plain.
+          SAFE_PREFIX="$(printf '%s' "${APP_NAME}-${VERSION_LABEL}" | tr -c 'A-Za-z0-9._-' '_')"
 
           # Handles --split-per-abi (several APKs) and --flavor (app-<flavor>-release.apk).
           shopt -s nullglob
@@ -352,7 +368,7 @@ jobs:
               suffix="${suffix%-release.apk}"
             fi
 
-            dest="${SAFE_PREFIX}-dev-${FILE_STAMP}-${SHORT_SHA}${suffix}.apk"
+            dest="${SAFE_PREFIX}${suffix}.apk"
             cp "$src" "$dest"
             echo "$dest" >> "$NAMES_FILE"
           done
@@ -365,11 +381,11 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # softprops/action-gh-release does not move an existing tag, so without
-      # this step `dev-latest` would keep pointing at the first build's commit.
-      - name: Point rolling tag at this commit
+      # this step a re-run of the same version would keep the old commit.
+      - name: Point release tag at this commit
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release-tag }}
+          RELEASE_TAG: ${{ needs.detect-version.outputs.release-tag }}
         run: |
           set -euo pipefail
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" > /dev/null 2>&1; then
@@ -383,8 +399,8 @@ jobs:
       - name: Publish to GitHub dev pre-release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release-tag }}
-          name: "Dev Pre-Release (${{ inputs.app-name }}) v${{ needs.detect-version.outputs.version }}"
+          tag_name: ${{ needs.detect-version.outputs.release-tag }}
+          name: "${{ inputs.app-name }} v${{ needs.detect-version.outputs.version }}"
           body: |
             **Version:** `${{ needs.detect-version.outputs.version }}`
             **Build time:** ${{ steps.package.outputs.build_time }}
@@ -395,13 +411,13 @@ jobs:
           fail_on_unmatched_files: true
           files: ${{ steps.package.outputs.files }}
 
-      # Remove every asset on the rolling release that is not part of THIS build.
+      # Remove every asset on this release that is not part of THIS build.
       # (Safer than "keep newest N", which breaks with multi-APK builds.)
       - name: Remove stale release assets
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release-tag }}
+          RELEASE_TAG: ${{ needs.detect-version.outputs.release-tag }}
         run: |
           set -euo pipefail
           KEEP="$RUNNER_TEMP/apk-names.txt"
