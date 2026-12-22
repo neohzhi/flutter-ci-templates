@@ -1,0 +1,96 @@
+name: Reusable Legal Pages Deploy
+
+# Stages static legal documents into _site/legal with a root redirect
+# index.html and deploys them to GitHub Pages.
+#
+# Caller must grant:
+#   permissions:
+#     contents: read
+#     pages: write
+#     id-token: write
+
+on:
+  workflow_call:
+    inputs:
+      site-title:
+        description: 'HTML <title> for the redirect index.html page'
+        required: true
+        type: string
+      docs-dir:
+        description: 'Path to the legal HTML docs directory'
+        required: false
+        type: string
+        default: 'docs/legal'
+      check-command:
+        description: 'Optional command to verify generated legal docs are up to date'
+        required: false
+        type: string
+        default: ''
+    outputs:
+      page-url:
+        description: 'Deployed GitHub Pages URL'
+        value: ${{ jobs.deploy.outputs.page-url }}
+
+jobs:
+  deploy:
+    name: Deploy to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      page-url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify legal docs are up to date
+        if: inputs.check-command != ''
+        env:
+          CHECK_COMMAND: ${{ inputs.check-command }}
+        run: |
+          set -euo pipefail
+          bash -lc "$CHECK_COMMAND"
+
+      - name: Stage static legal site
+        env:
+          SITE_TITLE: ${{ inputs.site-title }}
+          DOCS_DIR: ${{ inputs.docs-dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p _site/legal
+          cp -r "${DOCS_DIR}/." _site/legal/
+          touch _site/.nojekyll
+          python3 - <<'PY'
+          import html, os
+          title = html.escape(os.environ["SITE_TITLE"], quote=True)
+          content = f"""<!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta http-equiv="refresh" content="0; url=legal/">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>{title}</title>
+          </head>
+          <body>
+            <p>Redirecting to <a href="legal/">legal documents</a>…</p>
+          </body>
+          </html>
+          """
+          with open("_site/index.html", "w", encoding="utf-8") as f:
+              f.write(content)
+          PY
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: "_site"
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

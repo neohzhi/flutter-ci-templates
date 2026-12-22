@@ -1,0 +1,81 @@
+name: Reusable iOS Build Check
+
+# Compiles the iOS app (and optional widget extension) without signing,
+# catching Swift/Xcode/CocoaPods issues without needing a local Mac.
+
+on:
+  workflow_call:
+    inputs:
+      flutter-version:
+        description: 'Optional pinned Flutter version (empty = latest stable)'
+        required: false
+        type: string
+        default: ''
+      widget-extension:
+        description: 'Optional .appex bundle name expected inside Runner.app/PlugIns/'
+        required: false
+        type: string
+        default: ''
+      build-args:
+        description: 'Optional extra flags passed to flutter build ios'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      ENV_FILE:
+        required: false
+
+jobs:
+  build:
+    name: Build iOS without signing
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ inputs.flutter-version }}
+          channel: stable
+          cache: true
+
+      - name: Restore .env file (if provided)
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+        run: |
+          if [ -n "$ENV_FILE" ]; then
+            printf "%s\n" "$ENV_FILE" > .env
+          fi
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          flutter pub get
+          if grep -Eq '^[[:space:]]+build_runner:' pubspec.yaml; then
+            dart run build_runner build --delete-conflicting-outputs
+          fi
+
+      - name: Build iOS without signing
+        env:
+          BUILD_ARGS: ${{ inputs.build-args }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          flutter build ios --release --no-codesign $BUILD_ARGS
+
+      - name: Verify widget extension bundle
+        if: inputs.widget-extension != ''
+        env:
+          WIDGET_EXTENSION: ${{ inputs.widget-extension }}
+        run: |
+          set -euo pipefail
+          test -d "build/ios/iphoneos/Runner.app/PlugIns/${WIDGET_EXTENSION}"
+
+      - name: Remove .env from runner
+        if: always()
+        run: rm -f .env

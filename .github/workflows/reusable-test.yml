@@ -1,0 +1,101 @@
+name: Reusable Flutter Test
+
+# Runs formatting, static analysis, and unit/widget tests for a Flutter app.
+# Automatically runs `build_runner` when it is listed in pubspec.yaml.
+
+on:
+  workflow_call:
+    inputs:
+      flutter-version:
+        description: 'Optional pinned Flutter version (empty = latest stable)'
+        required: false
+        type: string
+        default: ''
+      format-paths:
+        description: 'Space-separated paths passed to dart format'
+        required: false
+        type: string
+        default: 'lib test'
+      analyze-args:
+        description: 'Optional extra flags passed to flutter analyze (e.g. --no-fatal-infos)'
+        required: false
+        type: string
+        default: ''
+      test-args:
+        description: 'Optional extra flags passed to flutter test'
+        required: false
+        type: string
+        default: ''
+      run-build-runner:
+        description: 'Auto-detect build_runner in pubspec.yaml and run codegen before analysis/tests'
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      ENV_FILE:
+        required: false
+
+jobs:
+  test:
+    name: Format, analyze, and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ inputs.flutter-version }}
+          channel: stable
+          cache: true
+
+      - name: Restore .env file (if provided)
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+        run: |
+          if [ -n "$ENV_FILE" ]; then
+            printf "%s\n" "$ENV_FILE" > .env
+          fi
+
+      - name: Install dependencies
+        env:
+          RUN_BUILD_RUNNER: ${{ inputs.run-build-runner }}
+        run: |
+          set -euo pipefail
+          flutter pub get
+          if [ "$RUN_BUILD_RUNNER" = "true" ] && grep -Eq '^[[:space:]]+build_runner:' pubspec.yaml; then
+            dart run build_runner build --delete-conflicting-outputs
+          fi
+
+      - name: Check formatting
+        env:
+          FORMAT_PATHS: ${{ inputs.format-paths }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          dart format --output=none --set-exit-if-changed $FORMAT_PATHS
+
+      - name: Analyze
+        env:
+          ANALYZE_ARGS: ${{ inputs.analyze-args }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          flutter analyze $ANALYZE_ARGS
+
+      - name: Run tests
+        env:
+          TEST_ARGS: ${{ inputs.test-args }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          flutter test $TEST_ARGS
+
+      - name: Remove .env from runner
+        if: always()
+        run: rm -f .env
