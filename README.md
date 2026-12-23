@@ -2,6 +2,16 @@
 
 Reusable GitHub Actions workflows for Flutter apps, kept in one place so all repositories stay consistent.
 
+## Versioning
+
+Apps call these workflows at `@v1`. After a change is verified on `main`, move the tag:
+
+```sh
+git tag -f v1 && git push -f origin v1
+```
+
+Use `v2` for a change that needs callers to be edited. The default Flutter version is set in the `flutter-version` input of each workflow.
+
 ## Workflows
 
 | Workflow | Purpose |
@@ -22,6 +32,7 @@ Builds a signed release APK and publishes a GitHub Release, **only when the top-
 | `version: 1.0.1+2` | `v1.0.1` | `my_app v1.0.1` | `my_app-v1.0.1.apk`, `SHA256SUMS.txt` |
 
 - Release notes are auto-generated from merged PRs and commits since the previous release.
+- Format, analyze and tests must pass first (`run-tests`, `analyze-args`). If they fail, fix the code and run the workflow manually, because a fix that leaves `pubspec.yaml` unchanged does not trigger a release.
 - A version that already has a release is **never overwritten**: the run is skipped with a warning. Set `overwrite-existing: true` to rebuild it deliberately.
 - By default only the version name counts (`1.0.1+2` to `1.0.1+3` does not release). Set `ignore-build-number: false` to release on build-number bumps too.
 
@@ -42,7 +53,7 @@ permissions:
 
 jobs:
   release:
-    uses: neohzhi/flutter-ci-templates/.github/workflows/reusable-android-apk.yml@main
+    uses: neohzhi/flutter-ci-templates/.github/workflows/reusable-android-apk.yml@v1
     with:
       app-name: my_app
       overwrite-existing: ${{ github.event_name == 'workflow_dispatch' }}
@@ -76,7 +87,7 @@ concurrency:
 
 jobs:
   test:
-    uses: neohzhi/flutter-ci-templates/.github/workflows/reusable-test.yml@main
+    uses: neohzhi/flutter-ci-templates/.github/workflows/reusable-test.yml@v1
 ```
 
 Optional inputs: `flutter-version`, `format-paths` (default `lib test`), `analyze-args`, `test-args`, `run-build-runner` (default `true`).
@@ -112,13 +123,13 @@ concurrency:
 
 jobs:
   build:
-    uses: neohzhi/flutter-ci-templates/.github/workflows/reusable-ios-build-check.yml@main
+    uses: neohzhi/flutter-ci-templates/.github/workflows/reusable-ios-build-check.yml@v1
     with:
       widget-extension: MyWidgetsExtension.appex # optional
 ```
 
 Optional inputs: `flutter-version`, `widget-extension`, `build-args`.
-Optional secret: `ENV_FILE`.
+Optional secrets: `ENV_FILE`, `MAPBOX_DOWNLOADS_TOKEN`.
 
 ---
 
@@ -148,7 +159,7 @@ concurrency:
 
 jobs:
   deploy:
-    uses: neohzhi/flutter-ci-templates/.github/workflows/reusable-legal-pages.yml@main
+    uses: neohzhi/flutter-ci-templates/.github/workflows/reusable-legal-pages.yml@v1
     with:
       site-title: "My App — Legal"
       check-command: "python3 tool/generate_legal_docs.py --check" # optional

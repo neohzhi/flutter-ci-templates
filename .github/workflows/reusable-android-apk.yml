@@ -29,10 +29,10 @@ on:
         required: true
         type: string
       flutter-version:
-        description: 'Optional pinned Flutter version (empty = latest stable)'
+        description: 'Flutter version; bump the default here to upgrade every app'
         required: false
         type: string
-        default: ''
+        default: '3.50.4'
       build-args:
         description: 'Optional extra Flutter build flags'
         required: false
@@ -58,6 +58,16 @@ on:
         required: false
         type: boolean
         default: true
+      run-tests:
+        description: 'Require format, analyze and tests to pass before building'
+        required: false
+        type: boolean
+        default: true
+      analyze-args:
+        description: 'Extra flags for flutter analyze in the test gate'
+        required: false
+        type: string
+        default: ''
       cleanup-old-runs:
         description: 'Delete older completed runs of the calling workflow'
         required: false
@@ -245,12 +255,31 @@ jobs:
           echo "$REASON"
 
   # ---------------------------------------------------------------------------
+  # Test gate: a version that fails checks is never published.
+  # `./` resolves to this repository at the same ref as this workflow.
+  # ---------------------------------------------------------------------------
+  test:
+    needs: detect-version
+    if: inputs.run-tests && needs.detect-version.outputs.changed == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-test.yml
+    with:
+      flutter-version: ${{ inputs.flutter-version }}
+      analyze-args: ${{ inputs.analyze-args }}
+    secrets:
+      ENV_FILE: ${{ secrets.ENV_FILE }}
+
+  # ---------------------------------------------------------------------------
   # Build: only runs when the gate says the version changed.
   # ---------------------------------------------------------------------------
   build-apk:
     name: Build and publish APK
-    needs: detect-version
-    if: needs.detect-version.outputs.changed == 'true'
+    needs: [detect-version, test]
+    if: >-
+      !cancelled() &&
+      needs.detect-version.outputs.changed == 'true' &&
+      (needs.test.result == 'success' || (!inputs.run-tests && needs.test.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Permissions are inherited from the caller (needs contents: write; add
@@ -297,7 +326,7 @@ jobs:
           java-version: '21'
 
       - name: Set up Flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           flutter-version: ${{ inputs.flutter-version }}
           channel: 'stable'
@@ -429,7 +458,7 @@ jobs:
           fi
 
       - name: Publish GitHub release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ needs.detect-version.outputs.release-tag }}
           name: "${{ inputs.app-name }} ${{ needs.detect-version.outputs.version-label }}"

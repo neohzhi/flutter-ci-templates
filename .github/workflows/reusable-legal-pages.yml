@@ -61,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p _site/legal
-          cp -r "${DOCS_DIR}/." _site/legal/
+          cp -R "${DOCS_DIR}/." _site/legal/
           touch _site/.nojekyll
           python3 - <<'PY'
           import html, os

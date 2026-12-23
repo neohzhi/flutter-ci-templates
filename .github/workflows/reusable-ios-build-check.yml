@@ -7,10 +7,10 @@ on:
   workflow_call:
     inputs:
       flutter-version:
-        description: 'Optional pinned Flutter version (empty = latest stable)'
+        description: 'Flutter version; bump the default here to upgrade every app'
         required: false
         type: string
-        default: ''
+        default: '3.50.4'
       widget-extension:
         description: 'Optional .appex bundle name expected inside Runner.app/PlugIns/'
         required: false
@@ -48,7 +48,7 @@ jobs:
           done < <(find ios -maxdepth 2 -name 'PrivacyInfo.xcprivacy' -print0)
 
       - name: Set up Flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           flutter-version: ${{ inputs.flutter-version }}
           channel: stable
