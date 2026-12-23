@@ -24,6 +24,8 @@ on:
     secrets:
       ENV_FILE:
         required: false
+      MAPBOX_DOWNLOADS_TOKEN:
+        required: false
 
 jobs:
   build:
@@ -36,6 +38,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Lint Xcode project and privacy manifests
+        run: |
+          set -euo pipefail
+          plutil -lint ios/Runner.xcodeproj/project.pbxproj
+          while IFS= read -r -d '' manifest; do
+            plutil -lint "$manifest"
+          done < <(find ios -maxdepth 2 -name 'PrivacyInfo.xcprivacy' -print0)
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -50,6 +60,16 @@ jobs:
         run: |
           if [ -n "$ENV_FILE" ]; then
             printf "%s\n" "$ENV_FILE" > .env
+          fi
+
+      - name: Configure Mapbox SDK downloads (if token provided)
+        env:
+          MAPBOX_DOWNLOADS_TOKEN: ${{ secrets.MAPBOX_DOWNLOADS_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "$MAPBOX_DOWNLOADS_TOKEN" ]; then
+            printf 'machine api.mapbox.com\nlogin mapbox\npassword %s\n' "$MAPBOX_DOWNLOADS_TOKEN" > ~/.netrc
+            chmod 600 ~/.netrc
           fi
 
       - name: Install dependencies
@@ -68,14 +88,23 @@ jobs:
           # shellcheck disable=SC2086
           flutter build ios --release --no-codesign $BUILD_ARGS
 
+      - name: Verify app privacy manifest
+        run: |
+          set -euo pipefail
+          if [ -f ios/Runner/PrivacyInfo.xcprivacy ]; then
+            test -f build/ios/iphoneos/Runner.app/PrivacyInfo.xcprivacy
+          fi
+
       - name: Verify widget extension bundle
         if: inputs.widget-extension != ''
         env:
           WIDGET_EXTENSION: ${{ inputs.widget-extension }}
         run: |
           set -euo pipefail
-          test -d "build/ios/iphoneos/Runner.app/PlugIns/${WIDGET_EXTENSION}"
+          appex="build/ios/iphoneos/Runner.app/PlugIns/${WIDGET_EXTENSION}"
+          test -d "$appex"
+          test -f "${appex}/PrivacyInfo.xcprivacy"
 
-      - name: Remove .env from runner
+      - name: Remove .env and Mapbox credentials from runner
         if: always()
-        run: rm -f .env
+        run: rm -f .env ~/.netrc

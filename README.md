@@ -8,7 +8,7 @@ Reusable GitHub Actions workflows for Flutter apps, kept in one place so all rep
 | --- | --- |
 | `reusable-android-apk.yml` | Builds, signs, verifies, and publishes a GitHub Release APK when `pubspec.yaml` `version:` changes (or on manual run). |
 | `reusable-test.yml` | Runs `flutter pub get`, optional `build_runner` codegen, `dart format --set-exit-if-changed`, `flutter analyze`, and `flutter test`. |
-| `reusable-ios-build-check.yml` | Compiles `flutter build ios --release --no-codesign` on macOS, auto-runs `build_runner` if present, and optionally verifies a widget extension `.appex`. |
+| `reusable-ios-build-check.yml` | Compiles `flutter build ios --release --no-codesign` on macOS, auto-runs `build_runner` if present, lints `project.pbxproj` and every `PrivacyInfo.xcprivacy` up front, verifies the app privacy manifest is bundled, and optionally verifies a widget extension `.appex` and its bundled privacy manifest. |
 | `reusable-legal-pages.yml` | Runs an optional legal docs check command, stages `docs/legal` with a root redirect `index.html`, and deploys to GitHub Pages. |
 
 ---
