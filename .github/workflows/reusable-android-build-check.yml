@@ -1,0 +1,91 @@
+name: Reusable Flutter Android Build Check
+
+# Compiles a DEBUG APK to prove the Android toolchain (Gradle, AGP, Kotlin,
+# plugins) still builds. No signing secrets are needed or used. Run it on pull
+# requests so dependency bumps that break the Android build are caught before
+# they reach main or a release.
+
+on:
+  workflow_call:
+    inputs:
+      flutter-version:
+        description: 'Flutter version; bump the default here to upgrade every app'
+        required: false
+        type: string
+        default: '3.50.4'
+      build-args:
+        description: 'Optional extra flags for flutter build apk'
+        required: false
+        type: string
+        default: ''
+      run-build-runner:
+        description: 'Auto-detect build_runner in pubspec.yaml and run codegen first'
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      ENV_FILE:
+        required: false
+
+jobs:
+  build:
+    name: Build debug APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version: ${{ inputs.flutter-version }}
+          channel: stable
+          cache: true
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Restore .env file (if provided)
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+        run: |
+          if [ -n "$ENV_FILE" ]; then
+            printf "%s\n" "$ENV_FILE" > .env
+          fi
+
+      - name: Build debug APK
+        env:
+          BUILD_ARGS: ${{ inputs.build-args }}
+          RUN_BUILD_RUNNER: ${{ inputs.run-build-runner }}
+        run: |
+          set -euo pipefail
+          # Drop machine-specific JDK paths so the runner's Java 21 is used.
+          if [ -f android/gradle.properties ]; then
+            sed -i '/^org\.gradle\.java\.home=/d' android/gradle.properties
+          fi
+          flutter pub get
+          if [ "$RUN_BUILD_RUNNER" = "true" ] && grep -Eq '^[[:space:]]+build_runner:' pubspec.yaml; then
+            dart run build_runner build --delete-conflicting-outputs
+          fi
+          # shellcheck disable=SC2086
+          flutter build apk --debug $BUILD_ARGS
+
+      - name: Remove .env from runner
+        if: always()
+        run: rm -f .env
