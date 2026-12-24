@@ -166,3 +166,7 @@ jobs:
 ```
 
 Optional inputs: `docs-dir` (default `docs/legal`), `check-command`.
+
+## `reusable-codeql.yml`
+
+CodeQL for Actions, Python, Kotlin and Swift. Turn off CodeQL default setup in each caller.

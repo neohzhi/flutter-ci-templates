@@ -1,0 +1,118 @@
+name: Reusable CodeQL
+
+# Replaces CodeQL default setup for Flutter apps. Kotlin and Swift must be
+# compiled while CodeQL watches, and that needs Flutter set up first.
+# Default setup must be turned off in every repository that calls this.
+
+on:
+  workflow_call:
+    inputs:
+      languages:
+        description: 'JSON list of CodeQL languages to scan'
+        required: false
+        type: string
+        default: '["actions","python","java-kotlin","swift"]'
+      flutter-version:
+        description: 'Flutter version; bump the default here to upgrade every app'
+        required: false
+        type: string
+        default: '3.50.4'
+    secrets:
+      ENV_FILE:
+        required: false
+      MAPBOX_DOWNLOADS_TOKEN:
+        required: false
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ${{ matrix.language == 'swift' && 'macos-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(inputs.languages) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 21
+        if: matrix.language == 'java-kotlin'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Flutter
+        if: matrix.language == 'java-kotlin' || matrix.language == 'swift'
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version: ${{ inputs.flutter-version }}
+          channel: stable
+          cache: true
+
+      - name: Prepare Flutter project
+        if: matrix.language == 'java-kotlin' || matrix.language == 'swift'
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+          MAPBOX_DOWNLOADS_TOKEN: ${{ secrets.MAPBOX_DOWNLOADS_TOKEN }}
+          LANGUAGE: ${{ matrix.language }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ENV_FILE" ]; then
+            printf '%s\n' "$ENV_FILE" > .env
+          fi
+          if [ -n "$MAPBOX_DOWNLOADS_TOKEN" ]; then
+            printf 'machine api.mapbox.com\nlogin mapbox\npassword %s\n' "$MAPBOX_DOWNLOADS_TOKEN" > ~/.netrc
+            chmod 600 ~/.netrc
+          fi
+          flutter pub get
+          if grep -Eq '^[[:space:]]+build_runner:' pubspec.yaml; then
+            dart run build_runner build --delete-conflicting-outputs
+          fi
+          if [ "$LANGUAGE" = "swift" ]; then
+            flutter build ios --config-only --release --no-codesign
+          else
+            sed -i '/^org\.gradle\.java\.home=/d' android/gradle.properties
+            # Force a real, in-process compile so CodeQL can see Kotlin.
+            printf '\norg.gradle.daemon=false\norg.gradle.caching=false\nkotlin.incremental=false\nkotlin.compiler.execution.strategy=in-process\n' >> android/gradle.properties
+          fi
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ (matrix.language == 'java-kotlin' || matrix.language == 'swift') && 'manual' || 'none' }}
+
+      - name: Build Android
+        if: matrix.language == 'java-kotlin'
+        run: flutter build apk --debug
+
+      - name: Build iOS
+        if: matrix.language == 'swift'
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}
+
+      - name: Remove credentials from runner
+        if: always()
+        run: rm -f .env ~/.netrc
